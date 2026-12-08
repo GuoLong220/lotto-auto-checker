@@ -2,6 +2,8 @@ import os
 from datetime import datetime
 import requests
 import json
+import re
+import html
 import random
 import logging
 import line_bot
@@ -24,28 +26,63 @@ def dumpJson(data):
     with open(file_path, 'w') as file:
         json.dump(data, file)
 
+HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; lotto-auto-checker)'}
+# 台彩官方 API (api.taiwanlottery.com) 自 2026-12-02 起對海外/雲端 IP 回 403，改抓 pilio 樂透彩幸運發財網
+NUMBERS_URL = 'https://www.pilio.idv.tw/ltobig/list.asp'
+PRIZE_URL = 'https://www.pilio.idv.tw/ltobig/ltobig_lastest_result.asp'
+PRIZE_NAMES = {
+    '頭獎': 'jackpotAssign', '貳獎': 'secondAssign', '參獎': 'thirdAssign', '肆獎': 'fourthAssign',
+    '伍獎': 'fifthAssign', '陸獎': 'sixthAssign', '柒獎': 'seventhAssign', '普獎': 'normalAssign',
+}
+
+def fetch_html(url):
+    result = requests.get(url, headers=HEADERS, timeout=30)
+    result.raise_for_status()
+    result.encoding = 'utf-8'
+    return result.text
+
+def html_to_text(raw):
+    raw = re.sub(r'(?s)<script.*?</script>|<style.*?</style>', ' ', raw)
+    text = html.unescape(re.sub(r'<[^>]+>', ' ', raw))
+    return re.sub(r'\s+', ' ', text)
+
+def fetch_today_numbers():
+    # 列表格式: <td class="date-cell">12/08<br>26(二)</td> <td class="number-cell">07, 12, ...</td> <td class="bonus-cell">33</td>
+    raw = fetch_html(NUMBERS_URL)
+    date_key = datetime.today().strftime('%m/%d') + r'\s*<br>\s*' + datetime.today().strftime('%y')
+    m = re.search(
+        r'date-cell">\s*' + date_key + r'.*?number-cell">(.*?)</td>.*?bonus-cell">\s*(\d+)\s*<',
+        raw, re.S)
+    if not m:
+        return None
+    numbers = [int(n) for n in re.findall(r'\d+', html.unescape(m.group(1)).replace('\xa0', ' '))]
+    if len(numbers) != 6:
+        raise ValueError(f'開獎號碼解析失敗: {numbers}')
+    return numbers, int(m.group(2))
+
+def fetch_today_prizes():
+    # 文字格式: 2026/12/08 - 大樂透獎金分配表 獎項 每注中獎獎金 中獎注數 頭獎 0 0 貳獎 0 0 參獎 79,766 25 ...
+    text = html_to_text(fetch_html(PRIZE_URL))
+    m = re.search(re.escape(datetime.today().strftime('%Y/%m/%d')) + r' - 大樂透獎金分配表(.*?)普獎\s+([\d,]+)', text)
+    if not m:
+        return None
+    block = m.group(1) + '普獎 ' + m.group(2)
+    prizes = {}
+    for name, key in PRIZE_NAMES.items():
+        pm = re.search(name + r'\s+([\d,]+)', block)
+        prizes[key] = int(pm.group(1).replace(',', '')) if pm else 0
+    return prizes
+
 def main():
-    url = f"https://api.taiwanlottery.com/TLCAPIWeB/Lottery/Lotto649Result?period&month={today_month}&pageNum=1&pageSize=50"
-    result = requests.get(url, timeout=30000)
-    req = result.json()
+    drawn = fetch_today_numbers()
+    prizes = fetch_today_prizes() if drawn else None
+    if not drawn or not prizes:
+        # 21:30 公告獎號、22:00 公告獎金，兩者都有才算完成，否則下一輪 cron 再試
+        raise ValueError('尚未取得開獎')
 
-    lotto649Res = {}
-    for data in req["content"]["lotto649Res"]:
-        lotteryDate = str(data['lotteryDate']).split("T")[0]
-        lottery = {}
-        lottery['period'] = data['period']
-        lottery['drawNumberSize'] = data['drawNumberSize'][:-1]
-        lottery['special-number'] = data['drawNumberSize'][-1]
-        lottery['jackpotAssign'] = data['jackpotAssign']['perPrize']
-        lottery['secondAssign'] = data['secondAssign']['perPrize']
-        lottery['thirdAssign'] = data['thirdAssign']['perPrize']
-        lottery['fourthAssign'] = data['fourthAssign']['perPrize']
-        lottery['fifthAssign'] = data['fifthAssign']['perPrize']
-        lottery['sixthAssign'] = data['sixthAssign']['perPrize']
-        lottery['seventhAssign'] = data['seventhAssign']['perPrize']
-        lottery['normalAssign'] = data['normalAssign']['perPrize']
-        lotto649Res[lotteryDate] = lottery
-
+    lottery = {'drawNumberSize': drawn[0], 'special-number': drawn[1]}
+    lottery.update(prizes)
+    lotto649Res = {today: lottery}
 
     lottoAssign = {
         '6_0': 'jackpotAssign',
@@ -71,7 +108,7 @@ def main():
     Prize = lottoAssign.get(RedeemPrize, 'notPrize')
     prizeAssign = lotto649Res[today].get(Prize, 0)
 
-    text = f"今日 {today} 第{today_nub_info['period']}期\n開獎號碼: \n\t{today_nub_info['drawNumberSize']} \n特別號: \n\t{[today_nub_info['special-number']]}\n\
+    text = f"今日 {today} 大樂透\n開獎號碼: \n\t{today_nub_info['drawNumberSize']} \n特別號: \n\t{[today_nub_info['special-number']]}\n\
     我們中獎的號碼: {numbers if numbers else random.choice(eggs_list)}\n\
     我們中獎的金額: {prizeAssign if prizeAssign != 0 else random.choice(eggs_list)}"
     
