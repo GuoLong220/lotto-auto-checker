@@ -12,3 +12,7 @@ __pycache__/
 .idea/
 
 status.json
+
+# 忽略執行紀錄
+app.log
+crontlog.txt
